@@ -6,6 +6,7 @@ Handles files of any size:
   - Large files  (≥ 100MB) — GCS resumable upload in 256MB chunks
   - Parallel workers copy MAX_WORKERS objects simultaneously
   - Retry with exponential back-off on transient errors
+  - Skips objects already copied with matching size (no re-upload)
 """
 
 import random
@@ -29,6 +30,20 @@ _print_lock = threading.Lock()
 def _log(msg: str):
     with _print_lock:
         print(msg)
+
+
+def _get_existing_blobs(gcs_client, bucket_name: str) -> dict:
+    """
+    Returns {blob_name: size_in_bytes} for all objects currently
+    in the destination GCS bucket. Used to skip unchanged objects.
+    """
+    existing = {}
+    try:
+        for blob in gcs_client.list_blobs(bucket_name):
+            existing[blob.name] = blob.size
+    except Exception:
+        pass
+    return existing
 
 
 def _upload_large(blob, s3_client, src_bucket: str, key: str, size: int):
@@ -116,67 +131,94 @@ def _migrate_bucket(s3_client, gcs_client, mapping):
         print(f"  ❌  Could not list objects in {src}: {e}")
         return {
             "job_id": job_id, "source_bucket": src, "target_bucket": dst,
-            "copied_objects": 0, "failed_objects": 0,
+            "copied_objects": 0, "failed_objects": 0, "skipped_objects": 0,
             "copied_bytes": 0, "copied_fmt": "0B", "status": "FAILED",
             "started_at": started_at,
             "finished_at": datetime.utcnow().isoformat() + "Z",
         }
 
-    total          = len(objects)
+    total = len(objects)
+
+    # ── Check what's already in GCS and skip unchanged objects ──
+    print(f"  🔎  Checking existing objects in {dst}...")
+    existing = _get_existing_blobs(gcs_client, dst)
+
+    to_copy = []
+    skipped_objects = 0
+    skipped_bytes   = 0
+
+    for key, size in objects:
+        if key in existing and existing[key] == size:
+            skipped_objects += 1
+            skipped_bytes   += size
+        else:
+            to_copy.append((key, size))
+
+    if skipped_objects:
+        print(f"  ⏭️   Skipping {skipped_objects} object(s) already copied "
+              f"and unchanged ({fmt_bytes(skipped_bytes)})")
+
     copied_objects = 0
     failed_objects = 0
     copied_bytes   = 0
 
-    # Separate large and small files for logging clarity
-    large = [(k, s) for k, s in objects if s >= LARGE_FILE_BYTES]
-    small = [(k, s) for k, s in objects if s <  LARGE_FILE_BYTES]
-    if large:
-        print(f"  ℹ️   {len(large)} large file(s) (≥100MB) will use resumable upload")
-        print(f"  ℹ️   {len(small)} small file(s) will use direct stream")
+    if not to_copy:
+        print(f"  ✅  Nothing to copy — all {total} object(s) already up to date.")
+    else:
+        # Separate large and small files for logging clarity
+        large = [(k, s) for k, s in to_copy if s >= LARGE_FILE_BYTES]
+        small = [(k, s) for k, s in to_copy if s <  LARGE_FILE_BYTES]
+        if large:
+            print(f"  ℹ️   {len(large)} large file(s) (≥100MB) will use resumable upload")
+            print(f"  ℹ️   {len(small)} small file(s) will use direct stream")
 
-    # Large files first — single-threaded to avoid saturating memory
-    for key, size in large:
-        success, nbytes = _copy_object(s3_client, gcs_bucket, src, key, size)
-        if success:
-            copied_objects += 1
-            copied_bytes   += nbytes
-        else:
-            failed_objects += 1
-
-    # Small files — parallel
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {
-            pool.submit(_copy_object, s3_client, gcs_bucket, src, key, size): (key, size)
-            for key, size in small
-        }
-        for future in as_completed(futures):
-            success, nbytes = future.result()
+        # Large files first — single-threaded to avoid saturating memory
+        for key, size in large:
+            success, nbytes = _copy_object(s3_client, gcs_bucket, src, key, size)
             if success:
                 copied_objects += 1
                 copied_bytes   += nbytes
             else:
                 failed_objects += 1
 
-            done = copied_objects + failed_objects
-            if done % max(1, total // 4) == 0 or done == total:
-                pct = int(done / total * 100) if total else 100
-                _log(f"  [{job_id}]  progress: {done}/{total}  ({pct}%)")
+        # Small files — parallel
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futures = {
+                pool.submit(_copy_object, s3_client, gcs_bucket, src, key, size): (key, size)
+                for key, size in small
+            }
+            for future in as_completed(futures):
+                success, nbytes = future.result()
+                if success:
+                    copied_objects += 1
+                    copied_bytes   += nbytes
+                else:
+                    failed_objects += 1
+
+                done    = copied_objects + failed_objects
+                pending = len(to_copy)
+                if done % max(1, pending // 4) == 0 or done == pending:
+                    pct = int(done / pending * 100) if pending else 100
+                    _log(f"  [{job_id}]  progress: {done}/{pending}  ({pct}%)")
 
     status = "COMPLETED" if failed_objects == 0 else "PARTIAL"
-    print(f"  [{job_id}]  Copied: {copied_objects}  Failed: {failed_objects}  "
+    print(f"  [{job_id}]  Copied: {copied_objects}  "
+          f"Skipped: {skipped_objects}  "
+          f"Failed: {failed_objects}  "
           f"{fmt_bytes(copied_bytes)}  STATUS: {status}")
 
     return {
-        "job_id":         job_id,
-        "source_bucket":  src,
-        "target_bucket":  dst,
-        "copied_objects": copied_objects,
-        "failed_objects": failed_objects,
-        "copied_bytes":   copied_bytes,
-        "copied_fmt":     fmt_bytes(copied_bytes),
-        "status":         status,
-        "started_at":     started_at,
-        "finished_at":    datetime.utcnow().isoformat() + "Z",
+        "job_id":          job_id,
+        "source_bucket":   src,
+        "target_bucket":   dst,
+        "copied_objects":  copied_objects,
+        "skipped_objects": skipped_objects,
+        "failed_objects":  failed_objects,
+        "copied_bytes":    copied_bytes,
+        "copied_fmt":      fmt_bytes(copied_bytes),
+        "status":          status,
+        "started_at":      started_at,
+        "finished_at":     datetime.utcnow().isoformat() + "Z",
     }
 
 

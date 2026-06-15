@@ -24,13 +24,51 @@ def discover_buckets(s3_client) -> list[dict]:
     return buckets
 
 
+def _filter_by_region(buckets: list[dict], metadata: list[dict]):
+    """
+    Asks the user if they want to filter the bucket list by region.
+    Returns (filtered_buckets, filtered_metadata).
+    If the user presses Enter, returns the original lists unchanged.
+    """
+    meta_map = {m["bucket_name"]: m for m in metadata}
+    regions  = sorted({meta_map.get(b["bucket_name"], {}).get("region", "unknown")
+                       for b in buckets})
+
+    print("\n" + "─" * 72)
+    print("  Available regions:")
+    for i, r in enumerate(regions, start=1):
+        count = sum(1 for b in buckets
+                    if meta_map.get(b["bucket_name"], {}).get("region") == r)
+        print(f"    [{i}]  {r:<20}  ({count} bucket{'s' if count != 1 else ''})")
+    print("─" * 72)
+    print("  Filter buckets by region? Enter a number, or press Enter to show all.")
+
+    raw = input("  Region filter: ").strip()
+
+    if not raw:
+        return buckets, metadata
+
+    if raw.isdigit() and 1 <= int(raw) <= len(regions):
+        chosen_region = regions[int(raw) - 1]
+        filtered_buckets  = [b for b in buckets
+                             if meta_map.get(b["bucket_name"], {}).get("region") == chosen_region]
+        filtered_metadata = [m for m in metadata if m["region"] == chosen_region]
+        print(f"\n  ✅  Showing only buckets in region: {chosen_region}\n")
+        return filtered_buckets, filtered_metadata
+
+    print("  ⚠️  Invalid selection — showing all buckets.\n")
+    return buckets, metadata
+
+
 def select_buckets(buckets: list[dict], metadata: list[dict] = None) -> list[dict]:
     """
     Prompts the user to select which buckets to migrate.
-    If metadata is provided, shows region, size, and object count per bucket.
+    If metadata is provided, shows region, size, and object count per bucket,
+    and offers an optional region filter first.
 
     Options:
-      - Type 'all'         → migrate every bucket
+      - Type 'all'         → migrate every bucket (in current filtered list)
+      - Type 'none'        → skip migration entirely (returns [])
       - Type '1,3'         → migrate buckets at index 1 and 3
       - Type '2'           → migrate only bucket at index 2
     """
@@ -39,6 +77,15 @@ def select_buckets(buckets: list[dict], metadata: list[dict] = None) -> list[dic
 
     # Build a lookup from bucket name → metadata row
     meta_map = {m["bucket_name"]: m for m in metadata} if metadata else {}
+
+    # ── Optional region filter ────────────────────────────────
+    if meta_map:
+        buckets, metadata = _filter_by_region(buckets, metadata)
+        meta_map = {m["bucket_name"]: m for m in metadata}
+
+        if not buckets:
+            print("\n  ⚠️  No buckets match that region. Nothing to migrate.\n")
+            return []
 
     print("\n" + "─" * 72)
     print("  Which buckets do you want to migrate?")
@@ -61,12 +108,17 @@ def select_buckets(buckets: list[dict], metadata: list[dict] = None) -> list[dic
             print(f"  [{i}]  {b['bucket_name']}")
 
     print("─" * 72)
-    print("  Type 'all' to migrate all buckets.")
+    print("  Type 'all'  to migrate all buckets shown above.")
+    print("  Type 'none' to skip migration entirely.")
     print("  Or enter numbers separated by commas  e.g.  1,3")
     print("─" * 72)
 
     while True:
         choice = input("  Your choice: ").strip().lower()
+
+        if choice == "none":
+            print("\n  ⏭️  No buckets selected — skipping migration.\n")
+            return []
 
         if choice == "all":
             selected = buckets
@@ -89,11 +141,13 @@ def select_buckets(buckets: list[dict], metadata: list[dict] = None) -> list[dic
 
             if invalid:
                 print(f"  ⚠️  Invalid numbers: {invalid}. "
-                      f"Please enter numbers between 1 and {len(buckets)}.\n")
+                      f"Please enter numbers between 1 and {len(buckets)}, "
+                      f"or type 'all' / 'none'.\n")
                 continue
 
             if not selected:
-                print("  ⚠️  No buckets selected. Please try again.\n")
+                print("  ⚠️  No buckets selected. Please try again, "
+                      "or type 'none' to skip.\n")
                 continue
 
             print(f"\n  ✅  {len(selected)} bucket(s) selected:")
@@ -103,4 +157,4 @@ def select_buckets(buckets: list[dict], metadata: list[dict] = None) -> list[dic
             return selected
 
         except ValueError:
-            print("  ⚠️  Invalid input. Type 'all' or numbers like 1,2,3\n")
+            print("  ⚠️  Invalid input. Type 'all', 'none', or numbers like 1,2,3\n")
